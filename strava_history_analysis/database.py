@@ -11,6 +11,9 @@ import polars as pl
 
 from .stravalib_wrapper import initialize_client
 
+# Time-series files in the bulk export that time_series_parser can read (.tcx come gzipped).
+SUPPORTED_DUMP_FILE_PATTERN = r"\.(fit|tcx|gpx)(\.gz)?$"
+
 
 def initialize_db_from_strava_dump(root_path="./"):
     strava_supplied_dataset = pl.read_csv(
@@ -34,14 +37,47 @@ def initialize_db_from_strava_dump(root_path="./"):
         pl.col("Average Heart Rate").cast(pl.Float64),
         pl.col("Max Heart Rate").cast(pl.Float64),
         pl.col("Average Cadence").cast(pl.Float64),
-        (pl.lit("fit_files/") + pl.col("Filename").str.strip_suffix(".gz")).alias(
-            "Filename"
-        ),
+        (pl.lit("fit_files/") + pl.col("Filename")).alias("Filename"),
     ]
 
-    fit_filter = pl.col("Filename").str.ends_with(".fit")
+    # Activities with no time-series file (manual entries) can't be analysed, so they're left out.
+    parseable = pl.col("Filename").str.contains(SUPPORTED_DUMP_FILE_PATTERN)
 
-    return strava_supplied_dataset.select(base_spine).filter(fit_filter)
+    return (
+        strava_supplied_dataset.select(base_spine)
+        .filter(parseable)
+        .with_columns(
+            pl.col("Filename").map_elements(
+                lambda f: _path_on_disk(f, root_path), return_dtype=pl.String
+            )
+        )
+        .sort("Activity ID")
+    )
+
+
+def _path_on_disk(filename: str, root_path: str) -> str:
+    """
+    The CSV lists every file gzipped (foo.fit.gz, foo.tcx.gz), but an unzipped export may hold
+    some of them decompressed (the .fit files here are). Prefer the decompressed file when it
+    exists, otherwise keep the listed name: time_series_parser reads gzipped files directly.
+    """
+    unzipped = filename.removesuffix(".gz")
+    if os.path.exists(os.path.join(root_path, unzipped)):
+        return unzipped
+    return filename
+
+
+def merge_strava_dump_into_spine(df: pl.DataFrame, root_path="./") -> pl.DataFrame:
+    """
+    Adds every activity from the bulk export that isn't in the spine yet, keeping the spine sorted
+    by Activity ID (update_spine_with_api_pull relies on that). Used to backfill a spine built
+    before .tcx/.gpx activities were ingested; returns df unchanged when there is nothing to add.
+    """
+    dump = initialize_db_from_strava_dump(root_path=root_path)
+    missing = dump.join(df.select("Activity ID"), on="Activity ID", how="anti")
+    if missing.height == 0:
+        return df
+    return pl.concat([df, missing.cast(df.schema)]).sort("Activity ID")
 
 
 def update_spine_with_api_pull(df: pl.DataFrame, root_path="./") -> pl.DataFrame:
@@ -154,13 +190,17 @@ def get_spine(root_path="./", poll_strava=True):
     Docstring for get_spine
 
     First it checks local cache for the spine db. If it doesn't exist, it creates it from the csv.
-    If poll_strava is False, it just returns to locally cached parquet file.
+    An existing cache is topped up with any bulk-export activities it lacks (see
+    merge_strava_dump_into_spine). If poll_strava is False, the Strava API is not called.
     """
     cached_df_path = os.path.join(root_path, "database", "spine.parquet")
     if os.path.exists(cached_df_path):
         df = pl.read_parquet(cached_df_path)
+        rows_cached = df.height
+        df = merge_strava_dump_into_spine(df, root_path=root_path)
         if poll_strava:
             df = update_spine_with_api_pull(df, root_path=root_path)
+        if poll_strava or df.height != rows_cached:
             df.write_parquet(cached_df_path)
     else:
         if not poll_strava:

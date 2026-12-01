@@ -143,7 +143,7 @@ The Strava API is rate-limited, so historical data is bootstrapped from the bulk
    fit_files/activities/<id>.fit       (or .fit.gz)
    ```
 
-Note: `initialize_db_from_strava_dump` filters to `.fit` activities only, so older (pre 2018 activities) `.gpx`/`.tcx` uploads will not be ingested.
+Note: `initialize_db_from_strava_dump` ingests `.fit`, `.tcx(.gz)` and `.gpx` activities from the bulk export. GPX files carry no power and usually no heart rate, and their speed and distance are derived from the GPS track.
 
 ### 6. Required directories
 
