@@ -87,6 +87,174 @@ def parse_strava_series(series_file_path: str) -> pl.DataFrame:
     return pl.DataFrame(dataframe)
 
 
+# ---- TCX and GPX ------------------------------------------------------------------------------
+#
+# Older uploads in the bulk export are .tcx (gzipped) or .gpx rather than .fit. Rather than add a
+# third and fourth raw column vocabulary, these parsers emit the same column names parse_fit_file
+# does ("timestamp (None)" as naive UTC, "power (watts)", "heart_rate (bpm)", ...), so everything
+# downstream treats them as fit-style frames. Two differences from a real fit frame:
+#   - positions are in degrees ("position_lat (degrees)"), not semicircles;
+#   - when the file has no speed (all GPX, some TCX), "speed (m/s)" is derived from distance over
+#     time, and when it has no distance (GPX), "distance (m)" is derived from the GPS track.
+# A column is only emitted if the file recorded at least one value for it, so "this activity has
+# no power" still shows up as a missing column, as it does for fit files.
+
+# Half-width, in samples, of the centred window used to derive speed from distance. Raw 1 s GPS
+# differences jitter by about 1 m/s at a standstill, which would straddle MOVING_SPEED_THRESHOLD.
+_DERIVED_SPEED_HALF_WINDOW = 2
+_EARTH_RADIUS_M = 6_371_000.0
+
+
+def _local_name(tag: str) -> str:
+    """XML tag without its namespace: '{http://...}Watts' -> 'Watts'."""
+    return tag.rsplit("}", 1)[-1]
+
+
+def _read_xml(path: str):
+    """Parse an XML file, gzipped or not. Strava's TCX exports start with stray whitespace before
+    the XML declaration, which ElementTree rejects, so it's stripped first."""
+    import gzip
+    import xml.etree.ElementTree as ET
+
+    opener = gzip.open if path.endswith(".gz") else open
+    with opener(path, "rb") as f:
+        return ET.fromstring(f.read().lstrip())
+
+
+def _children_by_name(element) -> dict:
+    return {_local_name(child.tag): child for child in element}
+
+
+def _float_or_none(element) -> float | None:
+    if element is None or element.text is None or not element.text.strip():
+        return None
+    return float(element.text)
+
+
+def parse_tcx_file(tcx_file_path: str) -> pl.DataFrame:
+    """Parses a (optionally gzipped) Garmin TCX file into a fit-style frame; see the section note."""
+    root = _read_xml(tcx_file_path)
+    rows = []
+    for trackpoint in root.iter():
+        if _local_name(trackpoint.tag) != "Trackpoint":
+            continue
+        fields = _children_by_name(trackpoint)
+        position = _children_by_name(fields["Position"]) if "Position" in fields else {}
+        heart_rate = (
+            _children_by_name(fields["HeartRateBpm"])
+            if "HeartRateBpm" in fields
+            else {}
+        )
+        # Power, speed and run cadence live in the ActivityExtension TPX block, whose namespace
+        # prefix varies between exporters (ns3:TPX vs a default-namespace TPX).
+        extension = {}
+        for element in fields["Extensions"].iter() if "Extensions" in fields else []:
+            extension.setdefault(_local_name(element.tag), element)
+        cadence = fields.get("Cadence")
+        if cadence is None:
+            cadence = extension.get("RunCadence")
+        rows.append(
+            {
+                "timestamp (None)": fields["Time"].text,
+                "position_lat (degrees)": _float_or_none(
+                    position.get("LatitudeDegrees")
+                ),
+                "position_long (degrees)": _float_or_none(
+                    position.get("LongitudeDegrees")
+                ),
+                "altitude (m)": _float_or_none(fields.get("AltitudeMeters")),
+                "distance (m)": _float_or_none(fields.get("DistanceMeters")),
+                "heart_rate (bpm)": _float_or_none(heart_rate.get("Value")),
+                "cadence (rpm)": _float_or_none(cadence),
+                "power (watts)": _float_or_none(extension.get("Watts")),
+                "speed (m/s)": _float_or_none(extension.get("Speed")),
+            }
+        )
+    return _finish_xml_frame(rows)
+
+
+def parse_gpx_file(gpx_file_path: str) -> pl.DataFrame:
+    """Parses a GPX track into a fit-style frame; see the section note."""
+    root = _read_xml(gpx_file_path)
+    rows = []
+    for trackpoint in root.iter():
+        if _local_name(trackpoint.tag) != "trkpt":
+            continue
+        fields = _children_by_name(trackpoint)
+        # Garmin's TrackPointExtension: hr, cad, atemp (and sometimes power) under <extensions>
+        extension = {}
+        for element in fields["extensions"].iter() if "extensions" in fields else []:
+            extension.setdefault(_local_name(element.tag), element)
+        rows.append(
+            {
+                "timestamp (None)": fields["time"].text if "time" in fields else None,
+                "position_lat (degrees)": float(trackpoint.get("lat")),
+                "position_long (degrees)": float(trackpoint.get("lon")),
+                "altitude (m)": _float_or_none(fields.get("ele")),
+                "heart_rate (bpm)": _float_or_none(extension.get("hr")),
+                "cadence (rpm)": _float_or_none(extension.get("cad")),
+                "temperature (C)": _float_or_none(extension.get("atemp")),
+                "power (watts)": _float_or_none(
+                    extension.get("power", fields.get("power"))
+                ),
+            }
+        )
+    return _finish_xml_frame(rows)
+
+
+def _finish_xml_frame(rows: list[dict]) -> pl.DataFrame:
+    df = pl.DataFrame(rows, infer_schema_length=None)
+    if df.height == 0:
+        return df
+    df = (
+        df.with_columns(
+            pl.col("timestamp (None)")
+            .str.to_datetime(time_zone="UTC")
+            .dt.replace_time_zone(None)
+        )
+        .filter(pl.col("timestamp (None)").is_not_null())
+        .sort("timestamp (None)", maintain_order=True)
+    )
+    # Drop fields the file never recorded, so they read as absent rather than all-null.
+    df = df.select(c for c in df.columns if df[c].null_count() < df.height)
+
+    has_position = "position_lat (degrees)" in df.columns
+    if "distance (m)" not in df.columns and has_position:
+        df = df.with_columns(_cumulative_gps_distance().alias("distance (m)"))
+    if "speed (m/s)" not in df.columns and "distance (m)" in df.columns:
+        df = df.with_columns(_speed_from_distance().alias("speed (m/s)"))
+    return df
+
+
+def _cumulative_gps_distance() -> pl.Expr:
+    """Cumulative haversine distance (m) along the track; samples without a fix add nothing."""
+    lat, lng = (
+        pl.col(c).forward_fill().radians()
+        for c in ("position_lat (degrees)", "position_long (degrees)")
+    )
+    a = ((lat - lat.shift(1)) / 2).sin() ** 2 + lat.cos() * lat.shift(1).cos() * (
+        (lng - lng.shift(1)) / 2
+    ).sin() ** 2
+    step = 2 * _EARTH_RADIUS_M * a.sqrt().arcsin()
+    return step.fill_null(0.0).cum_sum()
+
+
+def _speed_from_distance() -> pl.Expr:
+    """Speed (m/s) as distance over time across a centred window of samples."""
+    k = _DERIVED_SPEED_HALF_WINDOW
+    distance = pl.col("distance (m)").forward_fill()
+    seconds = pl.col("timestamp (None)").dt.epoch("ms") / 1e3
+
+    def ahead(e):
+        return e.shift(-k).fill_null(e.last())
+
+    def behind(e):
+        return e.shift(k).fill_null(e.first())
+
+    dt = ahead(seconds) - behind(seconds)
+    return pl.when(dt > 0).then((ahead(distance) - behind(distance)) / dt)
+
+
 # ---- Uniform time series -----------------------------------------------------------------------
 #
 # The two source formats name, encode and time-stamp their fields differently. Everything below
@@ -178,11 +346,14 @@ def to_uniform_time_series(
         fit_timestamp = pl.col("timestamp (None)").dt.replace_time_zone("UTC")
         timestamp = fit_timestamp
         elapsed = fit_timestamp - fit_timestamp.first()
+        # Real fit files store positions in semicircles; TCX/GPX frames store degrees.
         lat, lng = (
-            pl.col(c).cast(pl.Float64) * _SEMICIRCLES_TO_DEGREES
-            if c in raw.columns
+            pl.col(f"{c} (semicircles)").cast(pl.Float64) * _SEMICIRCLES_TO_DEGREES
+            if f"{c} (semicircles)" in raw.columns
+            else pl.col(f"{c} (degrees)")
+            if f"{c} (degrees)" in raw.columns
             else pl.lit(None, dtype=pl.Float64)
-            for c in ("position_lat (semicircles)", "position_long (semicircles)")
+            for c in ("position_lat", "position_long")
         )
 
     df = raw.select(
@@ -279,27 +450,21 @@ def get_time_series(file_path: str, root_path: str = "./") -> pl.DataFrame:
     """
     full_source_path = os.path.join(root_path, file_path)
 
-    # Derive cache path: fit_files/foo.fit -> cache/foo_fit.parquet
-    #                    fit_files/foo.json -> cache/foo_json.parquet
-    if file_path.endswith(".fit"):
-        cache_relative = file_path.replace("fit_files/", "cache/").replace(
-            ".fit", "_fit.parquet"
-        )
-    else:
-        cache_relative = file_path.replace("fit_files/", "cache/").replace(
-            ".json", "_json.parquet"
-        )
+    # Derive cache path: fit_files/foo.fit    -> cache/foo_fit.parquet
+    #                    fit_files/foo.json   -> cache/foo_json.parquet
+    #                    fit_files/foo.tcx.gz -> cache/foo_tcx.parquet
+    stem, extension = os.path.splitext(file_path.removesuffix(".gz"))
+    parser = _PARSERS_BY_EXTENSION.get(extension)
+    if parser is None:
+        raise ValueError(f"Don't know how to parse time series file {file_path}")
+    cache_relative = f"{stem}_{extension[1:]}.parquet".replace("fit_files/", "cache/")
 
     cache_path = os.path.join(root_path, cache_relative)
 
     if os.path.exists(cache_path):
         return pl.read_parquet(cache_path)
 
-    # Parse based on file type
-    if file_path.endswith(".fit"):
-        df = parse_fit_file(full_source_path)
-    else:
-        df = parse_strava_series(full_source_path)
+    df = parser(full_source_path)
 
     cache_dir = os.path.dirname(cache_path)
     os.makedirs(cache_dir, exist_ok=True)
@@ -318,3 +483,12 @@ def get_time_series(file_path: str, root_path: str = "./") -> pl.DataFrame:
             os.remove(temp_path)
         raise
     return df
+
+
+# Source file extension (after stripping any .gz) -> parser.
+_PARSERS_BY_EXTENSION = {
+    ".fit": parse_fit_file,
+    ".json": parse_strava_series,
+    ".tcx": parse_tcx_file,
+    ".gpx": parse_gpx_file,
+}

@@ -17,20 +17,21 @@ The project ingests Strava activity data from two sources and unifies them into 
 
 `database/spine.parquet` is the canonical per-activity index (one row per activity, scalar metadata, plus a `Filename` pointer to the time-series file). It is built and grown by `strava_history_analysis.database`:
 
-1. `initialize_db_from_strava_dump` — first-time build from the Strava bulk export CSV at `fit_files/activities.csv`. Filters to `.fit` activities only.
+1. `initialize_db_from_strava_dump` — first-time build from the Strava bulk export CSV at `fit_files/activities.csv`. Keeps every activity with a `.fit`, `.tcx(.gz)` or `.gpx` file (manual entries with no file are dropped). The CSV lists files as `.gz`; `Filename` points at whichever version exists on disk (the `.fit` files are unzipped, the `.tcx.gz` are not). `merge_strava_dump_into_spine` adds any dump activities missing from an existing spine; `get_spine` runs it on every call, so it's a no-op once backfilled.
 2. `update_spine_with_api_pull` — incremental: pulls activities newer than the last seen `Activity ID` via `stravalib`, writes per-activity time-series JSON to `fit_files/api_series_pulls/<id>.json`, and appends rows.
 3. `get_spine(root_path, poll_strava)` — the main entry point: reads cache, optionally polls API for deltas, writes back. **This is the function notebooks call.**
 
-So the spine is append-only and incrementally grown: bulk dump for history, API pulls for anything new. The `Activity ID` ordering invariant matters — `update_spine_with_api_pull` relies on `df["Activity ID"].last()` to know where to stop.
+So the spine is append-only and incrementally grown: bulk dump for history, API pulls for anything new. The spine is kept sorted by `Activity ID`, and that invariant matters — `update_spine_with_api_pull` relies on `df["Activity ID"].last()` to know where to stop. (IDs are mostly but not strictly chronological.)
 
-### Two time-series formats, unified via adapters
+### Time-series formats, unified via adapters
 
-Each activity's time-series lives in one of two formats:
+Each activity's time-series lives in one of these formats:
 
 - **Historical (`.fit` files)** under `fit_files/activities/`, parsed by `parse_fit_file`. Column names look like `"power (watts)"`, `"heart_rate (bpm)"`, `"timestamp (None)"`.
+- **Older uploads (`.tcx.gz`, `.gpx`)** under `fit_files/activities/`, parsed by `parse_tcx_file` / `parse_gpx_file`. These emit **fit-style column names** so everything downstream treats them as fit frames, except positions are `"position_lat (degrees)"`/`"position_long (degrees)"` rather than semicircles. When the file has no speed (all GPX, some TCX) `"speed (m/s)"` is derived from distance over a centred 5-sample window, and GPX `"distance (m)"` is cumulative haversine. Fields never recorded are omitted as columns (so legacy adapters still raise `ColumnNotFoundError`).
 - **API pulls (`.json` streams)** under `fit_files/api_series_pulls/`, parsed by `parse_strava_series`. Column names look like `"watts"`, `"heartrate"`, `"time"`, `"moving"`.
 
-`get_time_series(file_path, root_path)` in `time_series_parser.py` dispatches by extension and **caches parsed output as parquet under `cache/`** (e.g. `fit_files/foo.fit` → `cache/activities/foo_fit.parquet`). Always go through `get_time_series` rather than parsing directly.
+`get_time_series(file_path, root_path)` in `time_series_parser.py` dispatches by extension (`_PARSERS_BY_EXTENSION`, ignoring a trailing `.gz`) and **caches parsed output as parquet under `cache/`** (e.g. `fit_files/foo.fit` → `cache/activities/foo_fit.parquet`, `foo.tcx.gz` → `foo_tcx.parquet`). Always go through `get_time_series` rather than parsing directly.
 
 Downstream analysis must not branch on source format. Use `get_activity_time_series(spine, activity_id, root_path)` in `time_series_parser.py`, which returns a uniform frame (`UNIFORM_SCHEMA`: absolute UTC `timestamp`, `elapsed`, `moving_time`, `fIsMoving`, `power`, `heartrate`, `cadence`, `speed`, `distance`, `altitude`, `temperature`, `lat`, `lng`) whichever format the activity came from. It is resampled to 1 Hz by default (gaps are null rows, not moving), unrecorded fields are all-null rather than absent, and nothing is zero-filled. `fIsMoving` is `speed >= MOVING_SPEED_THRESHOLD` (1.5 m/s) for both formats; Strava's own `moving` flag is ignored. Format detection (presence of the `"moving"` column ⇒ Strava API) lives in `is_strava_api_series`; `to_uniform_time_series(raw, start_time)` does the conversion on a raw frame. Add new shared fields to `FIELD_NAME_MAPPINGS` in `time_series_parser.py` (`name → ([fit columns, in preference order], strava_column)`).
 
